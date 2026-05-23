@@ -1,7 +1,7 @@
 {
   "name": "dreinn-vpn-support-bot",
   "version": "1.0.0",
-  "description": "Dreinn VPN support bot with ticket system, admin Web App, Socket.io live chat and SQLite",
+  "description": "Dreinn VPN support bot with ticket system, admin Web App (auto-refresh) and SQLite",
   "main": "bot.js",
   "type": "commonjs",
   "scripts": {
@@ -12,7 +12,6 @@
     "better-sqlite3": "^11.8.1",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
-    "node-telegram-bot-api": "^0.66.0",
-    "socket.io": "^4.8.1"
+    "node-telegram-bot-api": "^0.66.0"
   }
 }

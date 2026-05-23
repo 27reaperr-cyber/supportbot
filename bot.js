@@ -5,7 +5,7 @@
  *   • Telegram support bot (categories, tickets, editable inline menu)
  *   • SQLite storage (better-sqlite3)
  *   • Admin Web App (Telegram Mini App) — minimalist dark/white panel
- *   • Live chat between admins and clients over Socket.io
+ *   • Live chat between admins and clients (panel auto-refreshes via polling)
  *   • Statuses, priorities, ratings, statistics, history, auto-cleanup
  *
  * The Web App is restricted to admin IDs listed in .env (ADMIN_IDS),
@@ -23,7 +23,6 @@ const crypto = require('crypto');
 const path = require('path');
 const http = require('http');
 const express = require('express');
-const { Server: SocketServer } = require('socket.io');
 const TelegramBot = require('node-telegram-bot-api');
 const Database = require('better-sqlite3');
 
@@ -504,7 +503,6 @@ bot.on('callback_query', async (cq) => {
       const t = Q.getTicket.get(Number(idStr));
       if (!t || t.user_id !== uid) return ack('Не найдено', true);
       Q.setRating.run(Number(nStr), null, t.id);
-      io.to('admins').emit('ticket:update', publicTicket(Q.getTicket.get(t.id)));
       state.set(uid, { step: 'await_rating_comment', ticketId: t.id, edit: base });
       await edit(
         `${pe('check')} Спасибо за оценку <b>${'⭐'.repeat(Number(nStr))}</b>!\n\n` +
@@ -581,7 +579,6 @@ bot.on('message', async (msg) => {
       `Можете дописывать сообщения — они добавятся к обращению.`,
       { reply_markup: { inline_keyboard: [[{ text: 'Мои обращения', callback_data: 'my', ...ico('file') }]] } });
 
-    io.to('admins').emit('ticket:new', publicTicket(t));
     notifyAdminsNewTicket(t, text);
     return;
   }
@@ -600,7 +597,6 @@ bot.on('message', async (msg) => {
     const t = Q.getTicket.get(st.ticketId);
     if (t) {
       Q.setRating.run(t.rating, text.slice(0, 500), t.id);
-      io.to('admins').emit('ticket:update', publicTicket(Q.getTicket.get(t.id)));
     }
     state.delete(uid);
     await send(uid, `${pe('party')} Спасибо за обратную связь!`, { reply_markup: kbBackHome() });
@@ -628,7 +624,6 @@ function appendUserMessage(ticketId, uid, text) {
   else Q.touchTicket.run(now(), ticketId);
   const fresh = Q.getTicket.get(ticketId);
   const m = Q.ticketMessages.all(ticketId).slice(-1)[0];
-  io.to('admins').emit('message:new', { ticketId, message: m, ticket: publicTicket(fresh) });
 }
 
 async function notifyAdminsNewTicket(t, firstText) {
@@ -709,17 +704,6 @@ function validateInitData(initData) {
 const app = express();
 app.use(express.json({ limit: '256kb' }));
 const server = http.createServer(app);
-const io = new SocketServer(server, { cors: { origin: false } });
-
-io.use((socket, next) => {
-  const auth = validateInitData(socket.handshake.auth && socket.handshake.auth.initData);
-  if (!auth) return next(new Error('unauthorized'));
-  socket.data.user = auth.user;
-  next();
-});
-io.on('connection', (socket) => {
-  socket.join('admins');
-});
 
 /* REST auth middleware */
 function requireAdmin(req, res, next) {
@@ -817,7 +801,6 @@ app.post('/api/tickets/:id/reply', requireAdmin, async (req, res) => {
 
   const fresh = Q.getTicket.get(t.id);
   const m = Q.ticketMessages.all(t.id).slice(-1)[0];
-  io.to('admins').emit('message:new', { ticketId: t.id, message: m, ticket: publicTicket(fresh) });
   await deliverAdminReply(t.id, text).catch((e) => console.error('deliver error', e.message));
   res.json({ ok: true, message: m, ticket: publicTicket(fresh) });
 });
@@ -830,7 +813,6 @@ app.post('/api/tickets/:id/status', requireAdmin, async (req, res) => {
   if (status === 'closed') Q.closeTicket.run(now(), req.admin.id, now(), t.id);
   else Q.setStatus.run(status, now(), t.id);
   const fresh = Q.getTicket.get(t.id);
-  io.to('admins').emit('ticket:update', publicTicket(fresh));
   await notifyStatusChange(fresh).catch(() => {});
   res.json({ ok: true, ticket: publicTicket(fresh) });
 });
@@ -842,7 +824,6 @@ app.post('/api/tickets/:id/priority', requireAdmin, (req, res) => {
   if (!PRIORITY[priority]) return res.status(400).json({ error: 'bad priority' });
   Q.setPriority.run(priority, now(), t.id);
   const fresh = Q.getTicket.get(t.id);
-  io.to('admins').emit('ticket:update', publicTicket(fresh));
   res.json({ ok: true, ticket: publicTicket(fresh) });
 });
 
@@ -864,9 +845,23 @@ app.get('/api/meta', requireAdmin, (req, res) => {
   res.json({ categories: CATEGORIES, statuses: STATUS, priorities: PRIORITY });
 });
 
+/* ---- health check (for the host's uptime probe) ---- */
+app.get('/healthz', (req, res) => res.json({ ok: true }));
+
 /* ---- the Web App page ---- */
 app.get('/', (req, res) => {
   res.type('html').send(PAGE);
+});
+
+/* Any unknown /api/* path must still answer JSON, never an HTML error page,
+   otherwise the panel's fetch().json() throws and shows a blank failure. */
+app.use('/api', (req, res) => res.status(404).json({ error: 'not_found', path: req.path }));
+
+/* Last-resort JSON error handler (keeps the panel diagnosable). */
+app.use((err, req, res, next) => {
+  console.error('[api error]', err && err.message);
+  if (res.headersSent) return next(err);
+  res.status(500).json({ error: 'server_error', message: String(err && err.message || err) });
 });
 
 /* ============================================================== *
@@ -1044,6 +1039,8 @@ const PAGE = `<!DOCTYPE html>
     <div>
       <div class="big">Dreinn<span style="color:var(--accent)">.</span></div>
       <p id="gateMsg">Проверяем доступ…</p>
+      <p id="gateSub" style="margin-top:6px;font-size:12px;opacity:.5"></p>
+      <button id="gateBtn" style="display:none;margin-top:18px;padding:10px 18px;border:1px solid var(--line);background:transparent;color:var(--fg);border-radius:10px;font:inherit;cursor:pointer">Проверить доступ</button>
     </div>
   </div>
 
@@ -1114,40 +1111,86 @@ const PAGE = `<!DOCTYPE html>
   var PRICOLOR = { low:'var(--grey)', medium:'var(--blue)', high:'var(--amber)', urgent:'var(--red)' };
   var STORDER = ['open','in_progress','waiting','closed'];
 
-  var state = { filterStatus:'active', filterPriority:'', q:'', tickets:[], current:null };
-  var socket = null;
+  var state = { filterStatus:'active', filterPriority:'', q:'', tickets:[], current:null, lastTotal:null, polling:false };
+  var pollTimer = null;
 
   function api(method, url, body){
-    return fetch(url, {
+    var sep = url.indexOf('?')===-1 ? '?' : '&';
+    var full = url + sep + 'initData=' + encodeURIComponent(initData);
+    return fetch(full, {
       method: method,
       headers: { 'Content-Type':'application/json', 'X-Telegram-Init-Data': initData },
       body: body ? JSON.stringify(body) : undefined
     }).then(function(r){
-      if(r.status===401){ gate('Доступ запрещён. Панель доступна только администраторам.'); throw new Error('401'); }
-      return r.json();
+      if(r.status===401){
+        var myId = (TG && TG.initDataUnsafe && TG.initDataUnsafe.user && TG.initDataUnsafe.user.id) || '—';
+        gate('Доступ запрещён',
+             'Ваш Telegram ID: ' + myId + '. Панель открыта только для ID из ADMIN_IDS в .env. Добавьте этот ID и перезапустите бота.');
+        throw new Error('401');
+      }
+      return r.text().then(function(txt){
+        var data; try{ data = JSON.parse(txt); }catch(e){ data = null; }
+        if(!r.ok || data===null){
+          var detail = (data && (data.message||data.error)) || ('HTTP '+r.status);
+          throw new Error(detail);
+        }
+        return data;
+      });
     });
   }
-  function gate(msg){ document.getElementById('gateMsg').textContent = msg; document.getElementById('gate').style.display='grid'; document.getElementById('app').style.display='none'; }
+  function gate(msg, sub, btn){
+    document.getElementById('gateMsg').textContent = msg;
+    document.getElementById('gateSub').textContent = sub || '';
+    var b = document.getElementById('gateBtn');
+    if(btn){ b.style.display='inline-block'; b.textContent = btn.label; b.onclick = btn.action; }
+    else { b.style.display='none'; }
+    document.getElementById('gate').style.display='grid';
+    document.getElementById('app').style.display='none';
+  }
   function toast(t){ var el=document.getElementById('toast'); el.textContent=t; el.classList.add('show'); setTimeout(function(){el.classList.remove('show');},1900); }
   function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
   function initials(s){ s=(s||'A').trim(); return (s[0]||'A').toUpperCase(); }
   function tfmt(ts){ var d=new Date(ts*1000); return d.toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}); }
   function ago(ts){ var s=Math.floor(Date.now()/1000)-ts; if(s<60)return 'только что'; if(s<3600)return Math.floor(s/60)+' мин'; if(s<86400)return Math.floor(s/3600)+' ч'; return Math.floor(s/86400)+' дн'; }
 
-  /* ---------- boot ---------- */
-  if(!initData){ gate('Откройте панель через Telegram (кнопка «Панель поддержки» в боте).'); return; }
+  /* ---------- boot: проверка входа из Telegram ---------- */
+  function boot(){
+    gate('Проверяем доступ…', '');
+    document.getElementById('gateBtn').style.display='none';
 
-  Promise.all([ api('GET','/api/me'), api('GET','/api/meta') ]).then(function(res){
-    var me = res[0].user; var meta = res[1];
-    STATUS = meta.statuses; PRIORITY = meta.priorities; CATS = meta.categories;
-    document.getElementById('meName').textContent = me.first_name || ('id'+me.id);
-    document.getElementById('meAv').textContent = initials(me.first_name);
-    document.getElementById('gate').style.display='none';
-    document.getElementById('app').style.display='grid';
-    buildTabs(); buildSelects(); loadQuicks(); refreshStats(); loadTickets();
-    connectSocket();
-    var h=location.hash.match(/t(\\d+)/); if(h){ openTicket(Number(h[1])); }
-  }).catch(function(e){ if(e.message!=='401') gate('Не удалось загрузить панель. Обновите страницу.'); });
+    // 1) Открыто ли вообще внутри Telegram?
+    if(!TG){
+      gate('Откройте панель внутри Telegram',
+           'Это служебная страница. Зайдите через кнопку «Панель поддержки» в боте, а не по ссылке в браузере.');
+      return;
+    }
+    // 2) Есть ли подписанные данные сессии?
+    initData = TG.initData || '';
+    if(!initData){
+      gate('Telegram не передал данные входа',
+           'Закройте панель и откройте её заново кнопкой «Панель поддержки» в боте. Прямая ссылка и старые вкладки не работают.',
+           { label:'Повторить', action:boot });
+      return;
+    }
+    // 3) Проверка на сервере (HMAC + список ADMIN_IDS)
+    Promise.all([ api('GET','/api/me'), api('GET','/api/meta') ]).then(function(res){
+      var me = res[0].user; var meta = res[1];
+      STATUS = meta.statuses; PRIORITY = meta.priorities; CATS = meta.categories;
+      document.getElementById('meName').textContent = me.first_name || ('id'+me.id);
+      document.getElementById('meAv').textContent = initials(me.first_name);
+      document.getElementById('gate').style.display='none';
+      document.getElementById('app').style.display='grid';
+      buildTabs(); buildSelects(); loadQuicks(); refreshStats(); loadTickets();
+      startPolling();
+      var h=location.hash.match(/t(\\d+)/); if(h){ openTicket(Number(h[1])); }
+    }).catch(function(e){
+      if(e.message==='401') return; // gate уже показан в api()
+      gate('Не удалось загрузить панель',
+           'Ошибка: ' + (e.message||'нет связи с сервером') + '. Проверьте, что бот запущен и домен указывает на него.',
+           { label:'Повторить', action:boot });
+    });
+  }
+  boot();
 
   /* ---------- tabs / selects ---------- */
   function buildTabs(){
@@ -1179,6 +1222,10 @@ const PAGE = `<!DOCTYPE html>
       chip('Оценка <b>'+(s.avg_rating!=null?s.avg_rating:'—')+'</b>');
       var frt = s.avg_first_response!=null ? humanDur(s.avg_first_response) : '—';
       chip('Ответ <b>'+frt+'</b>');
+      if(state.lastTotal!=null && state.polling && s.total>state.lastTotal){
+        toast('Новое обращение'); loadTickets();
+      }
+      state.lastTotal = s.total;
     });
   }
   function humanDur(sec){ if(sec<60)return sec+'с'; if(sec<3600)return Math.round(sec/60)+'м'; return Math.round(sec/3600)+'ч'; }
@@ -1276,12 +1323,27 @@ const PAGE = `<!DOCTYPE html>
     });
   }
 
-  /* ---------- socket ---------- */
-  function connectSocket(){
-    socket=io({ auth:{ initData: initData } });
-    socket.on('ticket:new', function(t){ toast('Новое обращение #'+t.id); loadTickets(); refreshStats(); });
-    socket.on('ticket:update', function(t){ loadTickets(); refreshStats(); if(state.current===t.id){ document.getElementById('statusSel').value=t.status; document.getElementById('prioritySel').value=t.priority; } });
-    socket.on('message:new', function(p){ loadTickets(); refreshStats(); if(state.current===p.ticketId && p.message.sender!=='admin'){ appendMsg(p.message); } });
+  /* ---------- polling (вместо Socket.io) ---------- */
+  function startPolling(){
+    state.polling = true;
+    if(pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(pollTick, 5000);
+  }
+  function pollTick(){
+    if(document.hidden) return;          // не дёргаем сервер, пока вкладка скрыта
+    refreshStats();                      // тут же ловится «новое обращение»
+    loadTickets();                       // обновляем список по текущему фильтру
+    if(state.current) refreshOpen();     // и открытый диалог
+  }
+  function refreshOpen(){
+    api('GET','/api/tickets/'+state.current).then(function(d){
+      var th=document.getElementById('thread');
+      if(!th) return;
+      var have = th.querySelectorAll('.msg').length;
+      if(d.messages.length !== have){ renderThread(d.messages, d.ticket); }
+      document.getElementById('statusSel').value = d.ticket.status;
+      document.getElementById('prioritySel').value = d.ticket.priority;
+    }).catch(function(){});
   }
 
   /* ---------- input handlers ---------- */
@@ -1301,7 +1363,22 @@ const PAGE = `<!DOCTYPE html>
  *  LAUNCH
  * ============================================================== */
 
-server.listen(PORT, () => {
+server.on('error', (err) => {
+  if (err && err.code === 'EADDRINUSE') {
+    console.error('────────────────────────────────────────────');
+    console.error('  ⚠  Порт ' + PORT + ' уже занят (EADDRINUSE).');
+    console.error('     Похоже, бот уже запущен другим процессом.');
+    console.error('     На хостинге должна быть ОДНА команда запуска: `node bot.js`.');
+    console.error('     Останавливаю этот дублирующий экземпляр.');
+    console.error('────────────────────────────────────────────');
+    try { bot.stopPolling().catch(() => {}); } catch (_) {}
+    try { db.close(); } catch (_) {}
+    process.exit(0);
+  }
+  console.error('[server error]', err && err.message);
+});
+
+server.listen(PORT, '0.0.0.0', () => {
   console.log('────────────────────────────────────────────');
   console.log('  Dreinn VPN — Support Bot');
   console.log('  Bot:        polling started');
